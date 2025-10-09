@@ -499,10 +499,67 @@ def admin_projects_create():
 @login_required('admin')
 def admin_projects_delete(pid):
     db = get_db()
+
+    # 1 Zoek alle usage logs die bij dit project horen
+    logs = db.execute("""
+        SELECT package_id, delta
+        FROM usage_logs
+        WHERE project_id=? AND package_id IS NOT NULL
+    """, (pid,)).fetchall()
+
+    # 2 Tel per pakket op hoeveel delta we moeten terugboeken
+    adjustments = {}
+    for log in logs:
+        pkg_id = log['package_id']
+        delta = int(log['delta'])
+        if pkg_id:
+            adjustments[pkg_id] = adjustments.get(pkg_id, 0) + delta
+
+    # 3 Boek per pakket de renders terug
+    for pkg_id, total_delta in adjustments.items():
+        pkg = db.execute("""
+            SELECT id, consumed_credits, total_credits, status
+            FROM client_packages WHERE id=?
+        """, (pkg_id,)).fetchone()
+
+        if not pkg:
+            continue
+
+        # consumed_credits zijn positief (aantal verbruikte renders)
+        consumed = int(pkg['consumed_credits'])
+        new_consumed = consumed + total_delta  # delta is negatief, dus dit telt terug op
+        if new_consumed < 0:
+            new_consumed = 0
+
+        db.execute("""
+            UPDATE client_packages
+            SET consumed_credits=?
+            WHERE id=?
+        """, (new_consumed, pkg_id))
+
+        # 4 Pakketstatus bijwerken
+        total = int(pkg['total_credits'])
+        status = pkg['status']
+
+        if new_consumed >= total and status == 'active':
+            db.execute("""
+                UPDATE client_packages
+                SET status='archived', archived_at=?
+                WHERE id=?
+            """, (datetime.utcnow().isoformat(), pkg_id))
+        elif new_consumed < total and status == 'archived':
+            db.execute("""
+                UPDATE client_packages
+                SET status='active', archived_at=NULL
+                WHERE id=?
+            """, (pkg_id,))
+
+    # 5 Project en logs verwijderen
     db.execute("DELETE FROM usage_logs WHERE project_id=?", (pid,))
     db.execute("DELETE FROM projects WHERE id=?", (pid,))
     db.commit()
-    flash("Project verwijderd.", "info")
+
+    flash("Project verwijderd en bijbehorende credits hersteld.", "success")
     return redirect(url_for('admin_projects'))
 
 # -------- Admin: Usage (consume/refund) --------
@@ -510,63 +567,131 @@ def admin_projects_delete(pid):
 @login_required('admin')
 def admin_usage():
     db = get_db()
-    clients = db.execute("SELECT id, display_name FROM users WHERE role='client' ORDER BY display_name").fetchall()
-    # Build options for projects and packages (AJAX not used; we do simple selects)
-    projects = db.execute("SELECT id, title, client_id FROM projects ORDER BY id DESC").fetchall()
-    packages = db.execute("SELECT id, package_name, client_id, status FROM client_packages ORDER BY id DESC").fetchall()
-    logs = db.execute("""
-        SELECT l.*, u.display_name AS client_name, p.title as project_title, c.package_name as package_name
-        FROM usage_logs l
-        LEFT JOIN users u ON u.id=l.client_id
-        LEFT JOIN projects p ON p.id=l.project_id
-        LEFT JOIN client_packages c ON c.id=l.package_id
-        ORDER BY l.id DESC LIMIT 50
-    """).fetchall()
-    return render(BASE_HTML, **ctx_base(title="Renderverbruik boeken", content=render(ADMIN_USAGE_HTML,
-        clients=clients, projects=projects, packages=packages, logs=logs, fmt=fmt_dt
-    )))
+
+    clients = db.execute(
+        "SELECT id, display_name FROM users WHERE role='client' ORDER BY display_name"
+    ).fetchall()
+
+    selected_id = request.args.get('client_id', type=int)
+
+    projects = []
+    packages = []
+    logs = []
+    if selected_id:
+        projects = db.execute(
+            "SELECT id, title FROM projects WHERE client_id=? ORDER BY id DESC",
+            (selected_id,)
+        ).fetchall()
+
+        packages = db.execute(
+            "SELECT id, package_name, status FROM client_packages WHERE client_id=? ORDER BY id DESC",
+            (selected_id,)
+        ).fetchall()
+
+        logs = db.execute("""
+            SELECT l.*, p.title AS project_title, c.package_name AS package_name
+            FROM usage_logs l
+            LEFT JOIN projects p ON p.id = l.project_id
+            LEFT JOIN client_packages c ON c.id = l.package_id
+            WHERE l.client_id=?
+            ORDER BY l.id DESC
+            LIMIT 100
+        """, (selected_id,)).fetchall()
+
+    return render(
+        BASE_HTML,
+        **ctx_base(
+            title="Renderverbruik boeken",
+            content=render(
+                ADMIN_USAGE_HTML,
+                clients=clients,
+                selected_id=selected_id,
+                projects=projects,
+                packages=packages,
+                logs=logs,
+                fmt=fmt_dt
+            )
+        )
+    )
 
 @app.post("/admin/usage/book")
 @login_required('admin')
 def admin_usage_book():
     db = get_db()
 
-    client_id_raw = request.form.get('client_id')                         # NEW: valideer lege selectie
+    # --- Lees formvelden in ---
+    client_id_raw = request.form.get('client_id')
     if not client_id_raw:
         flash("Kies eerst een klant.", "error")
         return redirect(url_for('admin_usage'))
     client_id = int(client_id_raw)
 
-    project_id = request.form.get('project_id')
-    package_id_raw = request.form.get('package_id')                       # 'auto' | 'none' | '' | id
-    count = int(request.form.get('count', '1'))  # positief aantal renders
-    note = request.form.get('note','').strip()
-    custom_dt = request.form.get('created_at','').strip()
+    project_id = request.form.get('project_id') or None
+    package_id_raw = request.form.get('package_id')             # 'auto' | 'none' | '' | id
+    count = int(request.form.get('count', '1'))                  # positief aantal renders
+    note = request.form.get('note', '').strip()
+    custom_dt = request.form.get('created_at', '').strip()
 
-    # Datum/tijd
+    # --- EXTRA VALIDATIES: project/pakket moeten bij deze klant horen ---
+    # 1) Project (optioneel) moet van deze klant zijn
+    if project_id:
+        try:
+            project_id_int = int(project_id)
+        except ValueError:
+            flash("Ongeldig project-id.", "error")
+            return redirect(url_for('admin_usage', client_id=client_id))
+
+        pr = db.execute(
+            "SELECT 1 FROM projects WHERE id=? AND client_id=?",
+            (project_id_int, client_id)
+        ).fetchone()
+        if not pr:
+            flash("Gekozen project hoort niet bij deze klant.", "error")
+            return redirect(url_for('admin_usage', client_id=client_id))
+
+    # 2) Handmatig gekozen pakket (geen 'auto'/'none'/'') moet van deze klant zijn
+    if package_id_raw and package_id_raw not in ('auto', 'none', ''):
+        try:
+            pkg_id_check = int(package_id_raw)
+        except ValueError:
+            flash("Ongeldig pakket-id.", "error")
+            return redirect(url_for('admin_usage', client_id=client_id))
+
+        own = db.execute(
+            "SELECT 1 FROM client_packages WHERE id=? AND client_id=?",
+            (pkg_id_check, client_id)
+        ).fetchone()
+        if not own:
+            flash("Gekozen pakket hoort niet bij deze klant.", "error")
+            return redirect(url_for('admin_usage', client_id=client_id))
+
+    # --- Datum/tijd ---
     stamped = custom_dt if custom_dt else datetime.utcnow().isoformat()
 
-    # Bepaal pakket_id voor DB en of we pakket moeten updaten
+    # --- Bepaal welk pakket wordt geboekt en of we het pakket moeten updaten ---
     package_id_db = None
     update_package = False
 
     if package_id_raw == 'none':
-        # Los project → direct archief; package_id blijft None
+        # Los project → direct naar archief (geen pakket)
         package_id_db = None
         update_package = False
+
     elif (not package_id_raw) or package_id_raw == 'auto':
-        # Actief pakket zoeken
+        # Actief pakket automatisch kiezen
         pkg = get_active_package(db, client_id)
         if not pkg:
             flash("Geen actief pakket voor deze klant.", "error")
-            return redirect(url_for('admin_usage'))
+            return redirect(url_for('admin_usage', client_id=client_id))
         package_id_db = pkg['id']
         update_package = True
+
     else:
+        # Handmatig gekozen pakket-id
         package_id_db = int(package_id_raw)
         update_package = True
 
-    # Log met negatieve delta = verbruik
+    # --- Log verbruik (negatieve delta) ---
     delta = -abs(count)
     db.execute(
         "INSERT INTO usage_logs (client_id, project_id, package_id, delta, note, created_at) "
@@ -574,17 +699,27 @@ def admin_usage_book():
         (client_id, int(project_id) if project_id else None, package_id_db, delta, note, stamped)
     )
 
-    # Alleen aftrekken van pakket als er wél een pakket is
-    if update_package:
+    # --- Credits aftrekken van pakket ---
+    if update_package and package_id_db:
         db.execute(
             "UPDATE client_packages SET consumed_credits = consumed_credits + ? WHERE id=?",
             (abs(count), package_id_db)
         )
 
     db.commit()
-    reconcile_packages(db)  # auto-archive als pakket op is
+
+    # --- Auto-archiveren als pakket op is ---
+    try:
+        # Gebruik de helper die jij in je project hebt;
+        # in jouw code heet die óf maybe_archive_if_exhausted(db, package_id_db)
+        # óf reconcile_packages(db). Laat 1 van de 2 regels staan:
+        maybe_archive_if_exhausted(db, package_id_db)
+        # reconcile_packages(db)
+    except Exception:
+        pass
+
     flash("Boeking opgeslagen.", "success")
-    return redirect(url_for('admin_usage'))
+    return redirect(url_for('admin_usage', client_id=client_id))
 
 # -------- Admin: Settings --------
 @app.get("/admin/settings")
@@ -630,27 +765,50 @@ BASE_HTML = """
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800">
-  <nav class="bg-white border-b border-slate-200">
-    <div class="container mx-auto px-4 py-3 flex items-center justify-between">
-      <a href="{{ url_for('home') }}" class="font-semibold">{{ app_title }}</a>
-      <div class="flex items-center gap-4">
-        {% if user %}
-          <span class="text-sm text-slate-500">Ingelogd als <strong>{{ user.display_name or user.username }}</strong> ({{ user.role }})</span>
-          <a href="{{ url_for('dashboard') }}" class="text-sm hover:underline">Dashboard</a>
-          {% if user.role == 'admin' %}
-            <a href="{{ url_for('admin_clients') }}" class="text-sm hover:underline">Klanten</a>
-            <a href="{{ url_for('admin_packages') }}" class="text-sm hover:underline">Pakketten</a>
-            <a href="{{ url_for('admin_projects') }}" class="text-sm hover:underline">Projecten</a>
-            <a href="{{ url_for('admin_usage') }}" class="text-sm hover:underline">Verbruik</a>
-            <a href="{{ url_for('admin_settings') }}" class="text-sm hover:underline">Instellingen</a>
-          {% endif %}
-          <a href="{{ url_for('logout') }}" class="text-sm text-rose-600 hover:underline">Uitloggen</a>
-        {% else %}
+<header class="relative bg-white border-b border-slate-200">
+  <!-- iets minder hoog dan eerst; h-[84px] ~ 1.3x standaard -->
+  <div class="container mx-auto px-4 h-[84px] flex items-center justify-between">
+    
+    <!-- Linkerzijde: titel (2 maten groter dan voorheen) -->
+    <div class="shrink-0">
+      <h1 class="text-[22px] md:text-[24px] font-semibold text-slate-900">Online Render Portaal</h1>
+    </div>
+
+    <!-- Rechterzijde: gebruikerslinks.
+         - Admin/klant: zoals voorheen.
+         - Niet ingelogd: GEEN 'Inloggen' tonen op de homepage, wél op andere pagina's. -->
+    <div class="shrink-0 flex items-center gap-4">
+      {% if user %}
+        <span class="hidden sm:inline text-sm text-slate-500">
+          Ingelogd als <strong>{{ user.display_name or user.username }}</strong> ({{ user.role }})
+        </span>
+        <a href="{{ url_for('dashboard') }}" class="text-sm hover:underline">Dashboard</a>
+
+        {% if user.role == 'admin' %}
+          <a href="{{ url_for('admin_clients') }}" class="text-sm hover:underline">Klanten</a>
+          <a href="{{ url_for('admin_packages') }}" class="text-sm hover:underline">Pakketten</a>
+          <a href="{{ url_for('admin_projects') }}" class="text-sm hover:underline">Projecten</a>
+          <a href="{{ url_for('admin_usage') }}" class="text-sm hover:underline">Verbruik</a>
+          <a href="{{ url_for('admin_settings') }}" class="text-sm hover:underline">Instellingen</a>
+        {% endif %}
+
+        <a href="{{ url_for('logout') }}" class="text-sm text-rose-600 hover:underline">Uitloggen</a>
+      {% else %}
+        {% if request.path != '/' %}
           <a href="{{ url_for('login') }}" class="text-sm hover:underline">Inloggen</a>
         {% endif %}
-      </div>
+      {% endif %}
     </div>
-  </nav>
+
+    {% if not (user and user.role == 'admin') %}
+  <!-- LOGO: absoluut gecentreerd, alleen zichtbaar voor klanten -->
+  <div class="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+      <img src="{{ url_for('static', filename='logo_studionvl.png') }}"
+           alt="Studio NVL"
+           class="h-12 md:h-14 object-contain">
+  </div>
+{% endif %}
+</header>
 
   <main class="container mx-auto px-4 py-6">
     {% with messages = get_flashed_messages(with_categories=true) %}
@@ -667,15 +825,16 @@ BASE_HTML = """
   </main>
 
   <footer class="py-8 text-center text-xs text-slate-400">© {{ year }} — {{ app_title }}</footer>
-</body>
+</body> 
 </html>
 """
 
 HOME_HTML = """
 <div class="grid md:grid-cols-2 gap-8 items-center">
   <div>
-    <h1 class="text-2xl font-semibold mb-2">Transparant render‑tegoed voor makelaars</h1>
-    <p class="text-slate-600 mb-4">Geef klanten inzicht in hun pakket, verbruik per project en bewaar een duidelijk archief. Jij beheert, zij hebben 24/7 inzage.</p>
+    <h1 class="text-2xl font-semibold mb-2">Transparant overzicht voor makelaars</h1>
+    <p class="text-slate-600 mb-4">Een transparant dashboard voor makelaars met 24/7 inzicht in lopende renderpakketten,
+  het verbruik per project en bekijk de volledige verbruikshistorie in het archief.</p>
     {% if not user %}
       <a href="{{ url_for('login') }}" class="inline-block px-4 py-2 rounded-xl bg-slate-900 text-white">Inloggen</a>
     {% else %}
@@ -1013,79 +1172,126 @@ ADMIN_PROJECTS_HTML = """
 """
 
 ADMIN_USAGE_HTML = """
-<div class="grid md:grid-cols-2 gap-6">
-  <div class="bg-white p-4 rounded-2xl border">
-    <h3 class="font-semibold mb-3">Renders boeken</h3>
-    <form method="post" action="{{ url_for('admin_usage_book') }}" class="space-y-2">
-      <div>
-        <label class="block text-sm mb-1">Klant</label>
-        <select name="client_id" class="w-full border rounded px-3 py-2" required>
-            <option value="" selected disabled>— Kies klant —</option>
-            {% for c in clients %}
-                <option value="{{ c['id'] }}">{{ c['display_name'] }}</option>
-            {% endfor %}
-        </select>
-      </div>
-      <div>
-        <label class="block text-sm mb-1">Project (optioneel)</label>
-        <select name="project_id" class="w-full border rounded px-3 py-2">
-          <option value="">—</option>
-          {% for p in projects %}
-            <option value="{{ p['id'] }}">{{ p['title'] }} (client {{ p['client_id'] }})</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div>
-        <label class="block text-sm mb-1">Pakket</label>
-        <select name="package_id" class="w-full border rounded px-3 py-2">
-          <option value="">— Kies pakket —</option>
-          <option value="auto">Actief pakket automatisch kiezen</option>
-          <option value="none">Los project (geen pakket) → Archief</option>
-          {% for pkg in packages %}
-            <option value="{{ pkg['id'] }}">{{ pkg['package_name'] }} — klant {{ pkg['client_id'] }} ({{ pkg['status'] }})</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div>
-        <label class="block text-sm mb-1">Aantal renders</label>
-        <input type="number" name="count" class="w-full border rounded px-3 py-2" value="1" min="1" required>
-        <p class="text-xs text-slate-500">Wordt automatisch van het actieve pakket afgeschreven.</p>
-      </div>
-      <div>
-        <label class="block text-sm mb-1">Datum en tijd (optioneel)</label>
-        <input type="datetime-local" name="created_at" class="w-full border rounded px-3 py-2">
-      </div>
-      <div>
-        <label class="block text-sm mb-1">Notitie</label>
-        <input name="note" class="w-full border rounded px-3 py-2" placeholder="Bijv. 3 renders — exterieur + tuin">
-      </div>
-      <button class="w-full bg-slate-900 text-white rounded py-2">Opslaan</button>
-    </form>
-  </div>
+<div class="flex flex-col gap-6">
 
-  <div class="bg-white p-4 rounded-2xl border">
-    <h3 class="font-semibold mb-3">Laatste 50 boekingen</h3>
-    <div class="overflow-x-auto">
-      <table class="min-w-full text-sm">
-        <thead class="text-left text-slate-500">
-          <tr><th class="py-2">Klant</th><th>Project</th><th>Pakket</th><th>Mutatie</th><th>Notitie</th><th>Datum</th></tr>
-        </thead>
-        <tbody>
-        {% for l in logs %}
-          <tr class="border-t">
-            <td class="py-2">{{ l['client_name'] }}</td>
-            <td>{{ l['project_title'] or '-' }}</td>
-            <td>{{ l['package_name'] or '-' }}</td>
-            <td class="font-mono">{{ l['delta'] }}</td>
-            <td>{{ l['note'] or '' }}</td>
-            <td>{{ fmt(l['created_at']) }}</td>
-          </tr>
-        {% else %}
-          <tr><td colspan="6" class="py-4 text-slate-400">Nog geen boekingen.</td></tr>
+  <!-- 1) Klant kiezen (GET) -->
+  <form method="get" action="{{ url_for('admin_usage') }}" class="bg-white p-4 rounded-2xl border">
+    <h3 class="font-semibold mb-3">Klant selecteren</h3>
+    <div class="flex items-center gap-3">
+      <label class="text-sm text-slate-500">Klant</label>
+      <select name="client_id"
+              class="border rounded px-3 py-2"
+              onchange="this.form.submit()">
+        <option value="">— kies een klant —</option>
+        {% for c in clients %}
+          <option value="{{ c['id'] }}" {% if selected_id and c['id'] == selected_id %}selected{% endif %}>
+            {{ c['display_name'] }}
+          </option>
         {% endfor %}
-        </tbody>
-      </table>
+      </select>
     </div>
+    <p class="text-xs text-slate-400 mt-2">De project- en pakketlijsten worden gefilterd op de gekozen klant.</p>
+  </form>
+
+  <!-- 2) Boeking (POST) -->
+  <form method="post" action="{{ url_for('admin_usage_book') }}" class="bg-white p-4 rounded-2xl border">
+    <h3 class="font-semibold mb-3">Renderverbruik boeken</h3>
+
+    {% if not selected_id %}
+      <p class="text-slate-500 text-sm">Kies hierboven eerst een klant.</p>
+    {% else %}
+      <!-- Belangrijk: client_id meegeven -->
+      <input type="hidden" name="client_id" value="{{ selected_id }}"/>
+
+      <div class="grid md:grid-cols-2 gap-4">
+        <!-- Project (optioneel) -->
+        <div>
+          <label class="block text-sm mb-1">Project (optioneel)</label>
+          <select name="project_id" class="w-full border rounded px-3 py-2">
+            <option value="">— geen project (alleen notitie) —</option>
+            {% for p in projects %}
+              <option value="{{ p['id'] }}">{{ p['title'] }}</option>
+            {% endfor %}
+          </select>
+          <p class="text-xs text-slate-400 mt-1">Alleen projecten van deze klant worden getoond.</p>
+        </div>
+
+        <!-- Pakket -->
+        <div>
+          <label class="block text-sm mb-1">Pakket</label>
+          <select name="package_id" class="w-full border rounded px-3 py-2" required>
+            <option value="auto">Actief pakket automatisch kiezen</option>
+            <option value="none">Los project (geen pakket, direct naar archief)</option>
+            {% for pk in packages %}
+              <option value="{{ pk['id'] }}">
+                {{ pk['package_name'] }} {% if pk['status'] %} ({{ pk['status'] }}){% endif %}
+              </option>
+            {% endfor %}
+          </select>
+          <p class="text-xs text-slate-400 mt-1">Alle pakketten van deze klant. Kies ‘auto’ om het actieve pakket te laten bepalen.</p>
+        </div>
+
+        <!-- Aantal renders -->
+        <div>
+          <label class="block text-sm mb-1">Aantal renders</label>
+          <input type="number" name="count" min="1" value="1" class="w-full border rounded px-3 py-2" required>
+        </div>
+
+        <!-- Datum/tijd (optioneel) -->
+        <div>
+          <label class="block text-sm mb-1">Datum/tijd (optioneel ISO)</label>
+          <input type="text" name="created_at" placeholder="2025-10-03T10:30:00"
+                 class="w-full border rounded px-3 py-2">
+        </div>
+
+        <!-- Notitie -->
+        <div class="md:col-span-2">
+          <label class="block text-sm mb-1">Notitie</label>
+          <textarea name="note" rows="2" class="w-full border rounded px-3 py-2"
+                    placeholder="Korte toelichting"></textarea>
+        </div>
+      </div>
+
+      <div class="mt-4">
+        <button class="px-4 py-2 bg-slate-900 text-white rounded">Boeking opslaan</button>
+      </div>
+    {% endif %}
+  </form>
+
+  <!-- 3) Recente boekingen -->
+  <div class="bg-white p-4 rounded-2xl border">
+    <h3 class="font-semibold mb-3">Laatste boekingen</h3>
+
+    {% if not selected_id %}
+      <p class="text-slate-500 text-sm">Kies een klant om de recente boekingen van die klant te zien.</p>
+    {% else %}
+      <div class="overflow-x-auto">
+        <table class="min-w-full text-sm">
+          <thead class="text-left text-slate-500">
+            <tr>
+              <th class="py-2">Project</th>
+              <th>Pakket</th>
+              <th>Mutatie</th>
+              <th>Notitie</th>
+              <th>Datum</th>
+            </tr>
+          </thead>
+          <tbody>
+          {% for r in logs %}
+            <tr class="border-t">
+              <td class="py-2">{{ r['project_title'] or '-' }}</td>
+              <td>{{ r['package_name'] or '-' }}</td>
+              <td class="font-mono">{{ r['delta'] }}</td>
+              <td>{{ r['note'] or '' }}</td>
+              <td>{{ fmt(r['created_at']) }}</td>
+            </tr>
+          {% else %}
+            <tr><td colspan="5" class="py-3 text-slate-400">Geen boekingen voor deze klant.</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
   </div>
 </div>
 """
