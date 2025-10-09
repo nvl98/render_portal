@@ -52,6 +52,13 @@ BASE_PATH = "/"  # mount point if you reverse proxy under a subpath
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 
+# === Database absolute path fix for PythonAnywhere ===
+import os
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, 'render_portal.db')
+# =====================================================
+
 # ---------- DB helpers ----------
 
 def get_db():
