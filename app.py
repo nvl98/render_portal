@@ -834,7 +834,7 @@ HOME_HTML = """
   <div>
     <h1 class="text-2xl font-semibold mb-2">Transparant overzicht voor makelaars</h1>
     <p class="text-slate-600 mb-4">Een transparant dashboard voor makelaars met 24/7 inzicht in lopende renderpakketten,
-  het verbruik per project en bekijk de volledige verbruikshistorie in het archief.</p>
+  het verbruik per project en de volledige verbruikshistorie in het archief.</p>
     {% if not user %}
       <a href="{{ url_for('login') }}" class="inline-block px-4 py-2 rounded-xl bg-slate-900 text-white">Inloggen</a>
     {% else %}
