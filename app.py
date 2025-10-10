@@ -185,14 +185,34 @@ def get_remaining(db, package_row) -> int:
     return int(package_row['total_credits']) - int(package_row['consumed_credits'])
 
 # Auto-archive if consumed >= total (correcte, generieke variant)
-def reconcile_packages(db):
-    """Ensure any fully consumed active packages are auto-archived."""
-    db.execute(
-        "UPDATE client_packages "
-        "SET status='archived', archived_at=? "
-        "WHERE status='active' AND consumed_credits >= total_credits",
-        (datetime.utcnow().isoformat(),)
-    )
+def reconcile_client_packages(db, client_id: int | None = None):
+    """Corrigeer pakketstatus op basis van verbruik (auto-archive / reactivate)."""
+    now = datetime.utcnow().isoformat()
+    if client_id:
+        db.execute(
+            "UPDATE client_packages "
+            "SET status='archived', archived_at=? "
+            "WHERE status='active' AND client_id=? AND consumed_credits >= total_credits",
+            (now, client_id)
+        )
+        db.execute(
+            "UPDATE client_packages "
+            "SET status='active', archived_at=NULL "
+            "WHERE status='archived' AND client_id=? AND consumed_credits < total_credits",
+            (client_id,)
+        )
+    else:
+        db.execute(
+            "UPDATE client_packages "
+            "SET status='archived', archived_at=? "
+            "WHERE status='active' AND consumed_credits >= total_credits",
+            (now,)
+        )
+        db.execute(
+            "UPDATE client_packages "
+            "SET status='active', archived_at=NULL "
+            "WHERE status='archived' AND consumed_credits < total_credits"
+        )
     db.commit()
 
 # ---------- Routes ----------
@@ -374,7 +394,7 @@ def reconcile_packages(db):
 @login_required('admin')
 def admin_packages():
     db = get_db()
-    reconcile_packages(db)
+    reconcile_client_packages(db)
     rows = db.execute("""
         SELECT p.*, u.display_name AS client_name
         FROM client_packages p
@@ -559,6 +579,20 @@ def admin_projects_delete(pid):
     db.execute("DELETE FROM projects WHERE id=?", (pid,))
     db.commit()
 
+    
+    # Voeg dit blok toe — controleert en herstelt pakketstatus
+    try:
+        row_client = db.execute(
+            "SELECT client_id FROM client_packages WHERE id IN "
+            "(SELECT package_id FROM usage_logs WHERE project_id=?)", (pid,)
+        ).fetchone()
+        if row_client:
+            reconcile_client_packages(db, row_client['client_id'])
+        else:
+            reconcile_client_packages(db)
+    except Exception as e:
+        print("⚠️ Fout bij reconcile_client_packages:", e)
+
     flash("Project verwijderd en bijbehorende credits hersteld.", "success")
     return redirect(url_for('admin_projects'))
 
@@ -583,10 +617,12 @@ def admin_usage():
             (selected_id,)
         ).fetchall()
 
-        packages = db.execute(
-            "SELECT id, package_name, status FROM client_packages WHERE client_id=? ORDER BY id DESC",
-            (selected_id,)
-        ).fetchall()
+        packages = db.execute("""
+            SELECT id, package_name, client_id, status, total_credits, consumed_credits
+            FROM client_packages
+            WHERE status='active'
+            ORDER BY id DESC
+        """).fetchall()
 
         logs = db.execute("""
             SELECT l.*, p.title AS project_title, c.package_name AS package_name
@@ -691,6 +727,35 @@ def admin_usage_book():
         package_id_db = int(package_id_raw)
         update_package = True
 
+    # --- Validatie: alleen op actief pakket en nooit over-boeken ---
+    if update_package:
+        pkg = db.execute(
+            "SELECT id, client_id, status, total_credits, consumed_credits FROM client_packages WHERE id=?",
+            (package_id_db,)
+        ).fetchone()
+        if not pkg:
+            flash("Ongeldig pakket.", "error")
+            return redirect(url_for('admin_usage'))
+
+        # pakket moet van zelfde klant zijn
+        if int(pkg['client_id']) != int(client_id):
+            flash("Gekozen pakket hoort niet bij deze klant.", "error")
+            return redirect(url_for('admin_usage'))
+
+        # pakket moet actief zijn
+        if pkg['status'] != 'active':
+            flash("Je kunt geen verbruik boeken op een gearchiveerd pakket.", "error")
+            return redirect(url_for('admin_usage'))
+
+        # niet meer boeken dan er over is
+        remaining = int(pkg['total_credits']) - int(pkg['consumed_credits'])
+        if count < 1:
+            flash("Aantal renders moet minimaal 1 zijn.", "error")
+            return redirect(url_for('admin_usage'))
+        if count > remaining:
+            flash(f"Te veel renders geboekt. Er zijn nog {remaining} renders over in dit pakket.", "error")
+            return redirect(url_for('admin_usage'))
+
     # --- Log verbruik (negatieve delta) ---
     delta = -abs(count)
     db.execute(
@@ -708,15 +773,11 @@ def admin_usage_book():
 
     db.commit()
 
-    # --- Auto-archiveren als pakket op is ---
+    # --- Auto-archiveren of heractiveren van pakketten ---
     try:
-        # Gebruik de helper die jij in je project hebt;
-        # in jouw code heet die óf maybe_archive_if_exhausted(db, package_id_db)
-        # óf reconcile_packages(db). Laat 1 van de 2 regels staan:
-        maybe_archive_if_exhausted(db, package_id_db)
-        # reconcile_packages(db)
-    except Exception:
-        pass
+        reconcile_client_packages(db, client_id)
+    except Exception as e:
+        print("⚠️ Fout bij auto-archiveren:", e)
 
     flash("Boeking opgeslagen.", "success")
     return redirect(url_for('admin_usage', client_id=client_id))
@@ -1327,3 +1388,4 @@ def ctx_base(title: str, content: str):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=True)
+    
